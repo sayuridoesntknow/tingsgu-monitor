@@ -1,0 +1,37 @@
+{
+  "stocks": [
+    {
+      "code": "601231",
+      "market": 1,
+      "alias": "环旭",
+      "decimals": 2,
+      "pctAlert": 3.0,
+      "priceHigh": 0,
+      "priceLow": 0,
+      "highNote": "",
+      "lowNote": "",
+      "deltaUp": 0.3,
+      "deltaDown": 0.3
+    }
+  ],
+
+  "times": [
+    { "at": "09:25", "text": "" },
+    { "at": "09:35", "text": "" },
+    { "at": "11:30", "text": "" },
+    { "at": "13:05", "text": "" },
+    { "at": "14:50", "text": "" },
+    { "at": "15:05", "text": "" }
+  ],
+
+  "deltaPrice": 0.1,
+  "deltaPct": 0,
+  "flushSec": 60,
+  "pollSec": 30,
+
+  "push": {
+    "group": "听股",
+    "level": "timeSensitive",
+    "sound": "alarm"
+  }
+}

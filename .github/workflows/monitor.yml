@@ -1,0 +1,49 @@
+name: 听股监测
+
+# 交易时段每 30 秒抓一次行情，按规则推送到手机。
+# 公开仓库的 Actions 分钟数免费不限，私有仓库每月只有 2000 分钟——
+# 这个任务一天跑约 5 小时，私有仓库撑不住，所以请用 public 仓库。
+
+on:
+  schedule:
+    # GitHub 的 cron 用的是 UTC。北京时间 = UTC+8
+    - cron: "0 1 * * 1-5"      # 09:00 北京，盯上午
+    - cron: "30 4 * * 1-5"     # 12:30 北京，盯下午
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式"
+        type: choice
+        options:
+          - once        # 只跑一轮，用来验证
+          - session     # 跑到收盘
+        default: once
+      dry_run:
+        description: "只打印，不真的推送"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tingsgu-monitor
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 开始盯盘
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          MODE: ${{ github.event.inputs.mode }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: python tingsgu_monitor.py

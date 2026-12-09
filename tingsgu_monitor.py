@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+听股 · 云端监测
+
+在 GitHub Actions 上跑：交易时段每 30 秒抓一次东财行情，按安卓版那套规则
+判断要不要提醒，需要时推到 iPhone（Bark / ntfy / 自定义 webhook）。
+
+为什么放云端：iOS 不让 App 后台轮询，手机端想"自己发现条件"是做不到的。
+但监控这件事本来就不必发生在手机上——放云端跑，手机只负责收推送。
+
+只用标准库，不需要 pip install。
+
+    python tingsgu_monitor.py --once --dry-run     # 抓一次，只打印
+    python tingsgu_monitor.py --once               # 抓一次，真推
+    python tingsgu_monitor.py                      # 跑完整个交易时段
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    CN_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:                                   # Windows 上没有 tzdata 时兜底
+    CN_TZ = timezone(timedelta(hours=8))
+
+HOSTS = ["push2.eastmoney.com", "82.push2.eastmoney.com"]
+FIELDS = "f1,f2,f3,f4,f6,f12,f13,f14,f18"
+UA = "Mozilla/5.0 (compatible; tingsgu-monitor/1.0)"
+
+# 交易时段的分钟数，和安卓版 Say.kt / iOS 版 Script.swift 完全一致
+OPEN_AUCTION = 9 * 60 + 15      # 555
+OPEN = 9 * 60 + 30              # 570
+NOON = 11 * 60 + 30             # 690
+AFTERNOON = 13 * 60             # 780
+CLOSE = 15 * 60                 # 900
+
+PREFIX = {
+    "pre_open": "昨日收盘",
+    "auction": "集合竞价",
+    "trading": "",
+    "noon": "午间收盘",
+    "closed": "收盘价",
+    "off_day": "收盘价",
+}
+
+
+# ---------------------------------------------------------------- 工具
+
+def log(*args):
+    print(*args, flush=True)
+
+
+def now_cn() -> datetime:
+    return datetime.now(CN_TZ)
+
+
+def phase_of(dt: datetime) -> str:
+    if dt.weekday() >= 5:
+        return "off_day"
+    hm = dt.hour * 60 + dt.minute
+    if hm < OPEN_AUCTION:
+        return "pre_open"
+    if hm < OPEN:
+        return "auction"
+    if hm <= NOON:
+        return "trading"
+    if hm < AFTERNOON:
+        return "noon"
+    if hm < CLOSE:
+        return "trading"
+    return "closed"
+
+
+def is_trading(dt: datetime) -> bool:
+    return phase_of(dt) in ("trading", "auction")
+
+
+def num(v) -> float:
+    """接口字段可能是数字、字符串，也可能是 "-" """
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def fmt_price(v: float, decimals: int) -> str:
+    return f"{v:.{decimals}f}"
+
+
+def fmt_pct(v: float) -> str:
+    return f"{v:+.2f}%"
+
+
+def sym(secid: str) -> str:
+    market, _, code = secid.partition(".")
+    return ("sh" if market == "1" else "sz") + code
+
+
+# ---------------------------------------------------------------- 行情
+
+@dataclass
+class Quote:
+    secid: str
+    code: str
+    name: str
+    price: float
+    pct: float
+    amount: float
+    pre_close: float
+    decimals: int
+
+    @property
+    def valid(self) -> bool:
+        return self.price > 0 or self.pre_close > 0
+
+
+def fetch(secids: list[str]) -> dict[str, Quote]:
+    """东财批量接口。失败换备用域名，两个都挂就返回空字典。"""
+    if not secids:
+        return {}
+    query = (
+        "fltt=2&invt=2&fields=" + FIELDS + "&secids=" + ",".join(secids)
+    )
+    for host in HOSTS:
+        url = f"https://{host}/api/qt/ulist.np/get?{query}"
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA,
+                "Referer": "https://quote.eastmoney.com/",
+            })
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "ignore"))
+        except Exception as exc:                    # 网络、解析都可能出问题
+            log(f"  [warn] {host} 取数失败：{type(exc).__name__}: {exc}")
+            continue
+
+        data = (payload or {}).get("data") or {}
+        diff = data.get("diff")
+        rows = []
+        if isinstance(diff, list):
+            rows = diff
+        elif isinstance(diff, dict):
+            rows = list(diff.values())
+
+        out: dict[str, Quote] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("f12") or "")
+            if not code:
+                continue
+            price = num(row.get("f2"))
+            pre = num(row.get("f18"))
+            if price <= 0 and pre <= 0:
+                continue
+            market = int(num(row.get("f13")))
+            secid = f"{market}.{code}"
+            out[secid] = Quote(
+                secid=secid,
+                code=code,
+                name=str(row.get("f14") or ""),
+                price=price,
+                pct=num(row.get("f3")),
+                amount=num(row.get("f6")),
+                pre_close=pre,
+                decimals=3 if int(num(row.get("f1"))) == 3 else 2,
+            )
+        if out:
+            return out
+    return {}
+
+
+# ---------------------------------------------------------------- 推送
+
+class Pusher:
+    """一个通知通道。BARK_KEY / NTFY_TOPIC / WEBHOOK_URL 配了哪个用哪个。"""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.bark_key = os.environ.get("BARK_KEY", "").strip()
+        self.ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
+        self.webhook = os.environ.get("WEBHOOK_URL", "").strip()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.bark_key or self.ntfy_topic or self.webhook)
+
+    def send(self, title: str, body: str, url: str = "") -> bool:
+        ok = False
+        if self.bark_key:
+            ok = self._bark(title, body, url) or ok
+        if self.ntfy_topic:
+            ok = self._ntfy(title, body, url) or ok
+        if self.webhook:
+            ok = self._webhook(title, body, url) or ok
+        if not self.configured:
+            log("  [push] 没有配置任何通道，只打印不推送")
+            log(f"  [push] {title} | {body.replace(chr(10), ' / ')}")
+        return ok
+
+    def _bark(self, title: str, body: str, url: str) -> bool:
+        payload = {
+            "device_key": self.bark_key,
+            "title": title,
+            "body": body,
+            "group": self.cfg.get("group", "听股"),
+            "level": self.cfg.get("level", "timeSensitive"),
+            "sound": self.cfg.get("sound", "alarm"),
+            "isArchive": 1,
+        }
+        if url:
+            payload["url"] = url
+        return self._post_json("https://api.day.app/push", payload)
+
+    def _ntfy(self, title: str, body: str, url: str) -> bool:
+        endpoint = self.cfg.get("ntfy_server", "https://ntfy.sh").rstrip("/")
+        data = body.encode("utf-8")
+        req = urllib.request.Request(
+            f"{endpoint}/{urllib.parse.quote(self.ntfy_topic)}",
+            data=data,
+            method="POST",
+            headers={
+                "Title": urllib.parse.quote(title),
+                "Priority": "high",
+                "Tags": "chart_with_upwards_trend",
+                "User-Agent": UA,
+            },
+        )
+        if url:
+            req.add_header("Click", url)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status < 400
+        except Exception as exc:
+            log(f"  [push] ntfy 失败：{exc}")
+            return False
+
+    def _webhook(self, title: str, body: str, url: str) -> bool:
+        return self._post_json(self.webhook, {"title": title, "body": body, "url": url})
+
+    @staticmethod
+    def _post_json(url: str, payload: dict) -> bool:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": UA,
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                text = resp.read().decode("utf-8", "ignore")[:200]
+                if resp.status >= 400:
+                    log(f"  [push] HTTP {resp.status} {text}")
+                    return False
+                # Bark 成功返回 {"code":200,...}，失败也返回 200，只能看 code
+                if '"code"' in text and '"code":200' not in text.replace(" ", ""):
+                    log(f"  [push] 通道返回异常：{text}")
+                    return False
+                return True
+        except Exception as exc:
+            log(f"  [push] 失败：{exc}")
+            return False
+
+
+# ---------------------------------------------------------------- 监测
+
+@dataclass
+class Stock:
+    code: str
+    market: int = 1
+    alias: str = ""
+    decimals: int = 2
+    pct_alert: float = 0.0        # 涨跌幅达到这个数提醒一次（当天只一次）
+    price_high: float = 0.0       # 上破提醒
+    price_low: float = 0.0        # 跌破提醒
+    high_note: str = ""
+    low_note: str = ""
+    delta_up: float = 0.0         # 较上次推送涨这么多就提醒
+    delta_down: float = 0.0       # 较上次推送跌这么多就提醒
+
+    @property
+    def secid(self) -> str:
+        return f"{self.market}.{self.code}"
+
+    @property
+    def label(self) -> str:
+        return self.alias or self.code
+
+
+# 配置里写 camelCase 也认，省得对着文档改字段名
+KEY_ALIASES = {
+    "pctAlert": "pct_alert",
+    "priceHigh": "price_high",
+    "priceLow": "price_low",
+    "highNote": "high_note",
+    "lowNote": "low_note",
+    "deltaUp": "delta_up",
+    "deltaDown": "delta_down",
+}
+
+
+def normalize(raw: dict) -> dict:
+    return {KEY_ALIASES.get(k, k): v for k, v in raw.items()}
+
+
+class Monitor:
+
+    def __init__(self, cfg: dict, pusher: Pusher, dry_run: bool = False):
+        self.cfg = cfg
+        self.pusher = pusher
+        self.dry_run = dry_run
+
+        self.stocks = [Stock(**normalize(s)) for s in cfg.get("stocks", [])]
+        self.times = cfg.get("times", [])                  # [{"at":"09:25","text":"..."}] 或 ["09:25"]
+        self.flush_sec = int(cfg.get("flushSec", 60))
+        self.poll_sec = int(cfg.get("pollSec", 30))
+        self.delta_price = float(cfg.get("deltaPrice", 0.0))
+        self.delta_pct = float(cfg.get("deltaPct", 0.0))
+
+        self.last_push_price: dict[str, float] = {}
+        self.last_push_pct: dict[str, float] = {}
+        self.prev_price: dict[str, float] = {}
+        self.fired: dict[str, set[str]] = {}
+        self.pending: list[tuple[str, str, str]] = []   # (标题, 正文, 链接)
+        self.last_flush = 0.0
+        self.fired_times: set[str] = set()
+        self.amount_hist: list[float] = []
+        self.stale_count = 0
+        self.day = ""
+
+    # -------------------------------------------------- 单次采集
+
+    def tick(self) -> bool:
+        now = now_cn()
+        day = now.strftime("%Y-%m-%d")
+        if day != self.day:
+            # 换日：清掉"当天只报一次"的记录
+            self.day = day
+            self.fired.clear()
+            self.fired_times.clear()
+            self.last_push_price.clear()
+            self.last_push_pct.clear()
+
+        quotes = fetch([s.secid for s in self.stocks])
+        if not quotes:
+            log(f"{now:%H:%M:%S} 没取到行情")
+            return False
+
+        phase = phase_of(now)
+        self._check_scheduled(now, quotes, phase)
+        # 盘前和休市不判穿越/异动：那时的"现价"还是上一个交易日的，判了就是假信号
+        if phase not in ("pre_open", "off_day"):
+            self._check_rules(now, quotes, phase)
+        self._flush(now)
+        self._check_holiday(now, phase, quotes)
+        return True
+
+    # -------------------------------------------------- 定时全量
+
+    def _check_scheduled(self, now: datetime, quotes: dict[str, Quote], phase: str) -> None:
+        hhmm = now.strftime("%H:%M")
+        for item in self.times:
+            if isinstance(item, str):
+                at, text = item, ""
+            else:
+                at, text = str(item.get("at", "")), str(item.get("text") or "").strip()
+            if at != hhmm or at in self.fired_times:
+                continue
+            self.fired_times.add(at)
+            if text:
+                self._emit(text)
+                continue
+            lines = []
+            for stock in self.stocks:
+                q = quotes.get(stock.secid)
+                if not q or not q.valid:
+                    continue
+                price = self._display_price(q, phase)
+                if price <= 0:
+                    continue
+                lines.append(f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}")
+            if lines:
+                head = PREFIX.get(phase, "")
+                title = f"听股 {hhmm}" + (f" · {head}" if head else "")
+                self._emit("\n".join(lines), title=title, urgent=True)
+
+    # -------------------------------------------------- 条件规则
+
+    def _check_rules(self, now: datetime, quotes: dict[str, Quote], phase: str) -> None:
+        for stock in self.stocks:
+            q = quotes.get(stock.secid)
+            if not q or not q.valid:
+                continue
+            price = self._display_price(q, phase)
+            if price <= 0:
+                continue
+            fired = self.fired.setdefault(stock.secid, set())
+            prev = self.prev_price.get(stock.secid)
+
+            # 1) 穿越买卖点：只在真的穿过去那一下报
+            if prev and prev > 0 and q.price > 0:
+                if stock.price_high > 0 and prev < stock.price_high <= q.price:
+                    if "high" not in fired:
+                        fired.add("high")
+                        note = stock.high_note or "压力位"
+                        self._emit(
+                            f"{stock.label}，上破{note}{fmt_price(stock.price_high, q.decimals)}，"
+                            f"现价{fmt_price(q.price, q.decimals)}",
+                            title="听股 · 上破",
+                            urgent=True,
+                            url=self._stock_url(q),
+                        )
+                if stock.price_low > 0 and prev > stock.price_low >= q.price:
+                    if "low" not in fired:
+                        fired.add("low")
+                        note = stock.low_note or "支撑位"
+                        self._emit(
+                            f"{stock.label}，跌破{note}{fmt_price(stock.price_low, q.decimals)}，"
+                            f"现价{fmt_price(q.price, q.decimals)}",
+                            title="听股 · 跌破",
+                            urgent=True,
+                            url=self._stock_url(q),
+                        )
+
+            # 2) 涨跌幅达到阈值，当天只报一次
+            if stock.pct_alert > 0 and abs(q.pct) >= stock.pct_alert and "pct" not in fired:
+                fired.add("pct")
+                self._emit(
+                    f"{stock.label}，涨跌幅{fmt_pct(q.pct)}，现价{fmt_price(price, q.decimals)}",
+                    title="听股 · 异动",
+                    urgent=True,
+                    url=self._stock_url(q),
+                )
+
+            # 3) 较上次推送涨/跌够多
+            last = self.last_push_price.get(stock.secid)
+            if last and last > 0:
+                diff = price - last
+                if stock.delta_up > 0 and diff >= stock.delta_up:
+                    self._emit(
+                        f"{stock.label}，较上次播报涨{diff:.2f}元，现价{fmt_price(price, q.decimals)}",
+                        title="听股 · 拉升",
+                        url=self._stock_url(q),
+                    )
+                elif stock.delta_down > 0 and -diff >= stock.delta_down:
+                    self._emit(
+                        f"{stock.label}，较上次播报跌{-diff:.2f}元，现价{fmt_price(price, q.decimals)}",
+                        title="听股 · 回落",
+                        url=self._stock_url(q),
+                    )
+
+            # 4) 门槛：价格和涨跌幅都没怎么动，就不更新基准，也不报
+            if self._passed_gate(stock.secid, price, q.pct):
+                self.last_push_price[stock.secid] = price
+                self.last_push_pct[stock.secid] = q.pct
+
+            self.prev_price[stock.secid] = q.price
+
+    def _passed_gate(self, code: str, price: float, pct: float) -> bool:
+        """和安卓版的播报门槛同一套：变化够大才认作"新基准" """
+        if self.delta_price <= 0 and self.delta_pct <= 0:
+            return True
+        last_price = self.last_push_price.get(code)
+        last_pct = self.last_push_pct.get(code)
+        if last_price is None or last_pct is None:
+            return True
+        hit_price = self.delta_price > 0 and abs(price - last_price) >= self.delta_price
+        hit_pct = self.delta_pct > 0 and abs(pct - last_pct) >= self.delta_pct
+        return hit_price or hit_pct
+
+    # -------------------------------------------------- 汇总发送
+
+    def _emit(self, text: str, title: str = "听股", urgent: bool = False, url: str = "") -> None:
+        item = (title, text, url)
+        if urgent:
+            # 穿越/异动不攒着，攒到下一轮可能就过时了
+            self._flush(now_cn(), force=True, extra=item)
+        else:
+            self.pending.append(item)
+
+    def _flush(self, now: datetime, force: bool = False, extra=None) -> None:
+        items = list(self.pending)
+        if extra:
+            items.insert(0, extra)
+        if not items:
+            return
+        if not force and (now.timestamp() - self.last_flush) < self.flush_sec:
+            return
+
+        self.pending.clear()
+        self.last_flush = now.timestamp()
+
+        # 同标题的合成一条，避免一个 tick 里三只股票发三条通知
+        groups: dict[str, list[str]] = {}
+        urls: dict[str, str] = {}
+        for title, text, url in items:
+            groups.setdefault(title, []).append(text)
+            if url and title not in urls:
+                urls[title] = url
+
+        stamp = now.strftime("%H:%M")
+        for title, texts in groups.items():
+            body = "\n".join(texts)
+            full_title = f"{title} {stamp}" if title == "听股" else title
+            log(f"{stamp} 推送 → {full_title}")
+            for line in body.split("\n"):
+                log(f"    {line}")
+            if not self.dry_run:
+                self.pusher.send(full_title, body, urls.get(title, ""))
+
+    # -------------------------------------------------- 休市判定
+
+    def _check_holiday(self, now: datetime, phase: str, quotes: dict[str, Quote]) -> None:
+        """法定节假日没有行情，成交额会一直不动。连续 10 次不动就认定休市，别空转。"""
+        if phase != "trading":
+            self.amount_hist.clear()
+            self.stale_count = 0
+            return
+        hm = now.hour * 60 + now.minute
+        if hm < OPEN + 5:
+            return
+
+        total = sum(q.amount for q in quotes.values())
+        if self.amount_hist and abs(total - self.amount_hist[-1]) < 1:
+            self.stale_count += 1
+        else:
+            self.stale_count = 0
+        self.amount_hist.append(total)
+        if len(self.amount_hist) > 12:
+            self.amount_hist.pop(0)
+
+        if self.stale_count >= 10:
+            log("成交额 5 分钟没变化，判定今天休市，收工")
+            raise SystemExit(0)
+
+    # -------------------------------------------------- 小工具
+
+    @staticmethod
+    def _display_price(q: Quote, phase: str) -> float:
+        if phase == "pre_open" and q.pre_close > 0:
+            return q.pre_close
+        return q.price if q.price > 0 else q.pre_close
+
+    @staticmethod
+    def _stock_url(q: Quote) -> str:
+        prefix = "sh" if q.secid.startswith("1.") else "sz"
+        return f"https://quote.eastmoney.com/{prefix}{q.code}.html"
+
+
+# ---------------------------------------------------------------- 入口
+
+def load_config(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def run_once(cfg: dict, pusher: Pusher, dry: bool) -> int:
+    monitor = Monitor(cfg, pusher, dry_run=dry)
+    log(f"一次性检查：{len(monitor.stocks)} 只股票，时段 {phase_of(now_cn())}")
+    ok = monitor.tick()
+    monitor._flush(now_cn(), force=True)
+    if not ok:
+        log("取不到行情。手动测试时返回非零，好在 Actions 里一眼看出是红的。")
+        return 1
+    return 0
+
+
+def run_session(cfg: dict, pusher: Pusher, dry: bool) -> None:
+    monitor = Monitor(cfg, pusher, dry_run=dry)
+
+    # 一次 job 最多跑 6 小时，撑不住一整天。上午场 11:35 收，下午场 15:10 收。
+    start = now_cn()
+    default_end = "11:35" if start.hour < 12 else "15:10"
+    end_at = str(cfg.get("end") or default_end)
+    eh, em = (int(x) for x in end_at.split(":"))
+
+    log(f"开始盯盘：{len(monitor.stocks)} 只，每 {monitor.poll_sec}s 一次，{end_at} 收工")
+
+    while True:
+        now = now_cn()
+        if now.hour * 60 + now.minute >= eh * 60 + em:
+            log("到点了，收工")
+            break
+        try:
+            monitor.tick()
+        except SystemExit:
+            raise
+        except Exception as exc:                    # 单次出错不能把整个时段带崩
+            log(f"  [warn] 这一轮出错：{type(exc).__name__}: {exc}")
+        time.sleep(monitor.poll_sec)
+
+    monitor._flush(now_cn(), force=True)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    dry = "--dry-run" in args or os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+    once = "--once" in args or os.environ.get("MODE", "") == "once"
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    cfg_path = os.environ.get("CONFIG") or os.path.join(here, "config.json")
+    cfg = load_config(cfg_path)
+
+    pusher = Pusher(cfg.get("push", {}))
+    if not pusher.configured and not dry:
+        log("[warn] BARK_KEY / NTFY_TOPIC / WEBHOOK_URL 都没配，这次只打印")
+
+    if once:
+        sys.exit(run_once(cfg, pusher, dry))
+    else:
+        run_session(cfg, pusher, dry)
+
+
+if __name__ == "__main__":
+    main()
