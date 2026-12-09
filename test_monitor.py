@@ -199,6 +199,44 @@ def test_round():
     check("一天报了多次（不是只报一次）", len(p.sent) == 3, len(p.sent))
 
 
+def test_split_push():
+    print("多只同时达标：首轮合并，之后每只单独一条")
+    cfg = {
+        "stocks": [
+            {"code": "601231", "market": 1, "alias": "环旭", "decimals": 2},
+            {"code": "300059", "market": 0, "alias": "东财", "decimals": 2},
+        ],
+        "times": [], "deltaPrice": 0, "deltaPct": 2.0,
+        "flushSec": 0, "pollSec": 1, "push": {},
+    }
+    p = FakePusher()
+    m = tm.Monitor(cfg, p, dry_run=False)
+    m.day = "2026-12-09"
+
+    qs = {
+        "1.601231": quote("601231", 10.0, 1.0, market=1),
+        "0.300059": quote("300059", 20.0, 1.0, market=0),
+    }
+    now = datetime(2026, 12, 9, 9, 31, tzinfo=tm.CN_TZ)
+    m._check_round(now, qs, "trading")
+    m._flush(now, force=True)
+    check("首轮合并成 1 条", len(p.sent) == 1, len(p.sent))
+    check("首轮标题是一览", "一览" in p.sent[0][0], p.sent[0][0])
+    check("首轮正文两行", p.sent[0][1].count("\n") == 1, p.sent[0][1])
+
+    qs2 = {
+        "1.601231": quote("601231", 10.0, 3.5, market=1),
+        "0.300059": quote("300059", 20.0, 4.0, market=0),
+    }
+    now2 = datetime(2026, 12, 9, 9, 32, tzinfo=tm.CN_TZ)
+    m._check_round(now2, qs2, "trading")
+    m._flush(now2, force=True)
+    check("两只都动 → 各一条，共 3 条", len(p.sent) == 3, len(p.sent))
+    check("第二、三条正文只有一只", all("\n" not in t[1] for t in p.sent[1:]), p.sent[1:])
+    check("带跳转链接", all(t[2].startswith("https://quote.eastmoney.com/") for t in p.sent[1:]),
+          [t[2] for t in p.sent[1:]])
+
+
 def test_parse_and_format():
     print("格式化")
     check("涨跌幅带正号", tm.fmt_pct(1.234) == "+1.23%")
@@ -212,7 +250,8 @@ def main():
     for fn in [
         test_phase, test_cross_high, test_cross_once_per_day, test_no_cross,
         test_pct_alert, test_delta, test_pre_open_price,
-        test_scheduled_summary, test_gate, test_round, test_parse_and_format,
+        test_scheduled_summary, test_gate, test_round, test_split_push,
+        test_parse_and_format,
     ]:
         fn()
     print()

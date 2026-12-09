@@ -373,6 +373,10 @@ class Monitor:
         self.amount_hist: list[float] = []
         self.stale_count = 0
         self.day = ""
+        # 每个 job 的第一轮用来立基准，合成一条总览，之后才按只拆开
+        self.baselined = False
+        # 一轮里多只同时达标：split 每只一条（默认，能各自跳转），merge 合成一条
+        self.split = str(cfg.get("pushMode", "split")).lower() != "merge"
 
     # -------------------------------------------------- 单次采集
 
@@ -540,7 +544,7 @@ class Monitor:
         走到 6% 再报一次，一天可以报很多次。这和「当天只报一次」的个股异动
         （pct_alert，对应安卓的 changePct）是两回事，后者默认关闭。
         """
-        lines: list[str] = []
+        hit: list[tuple[Stock, Quote, float]] = []
         for stock in self.stocks:
             q = quotes.get(stock.secid)
             if not q or not q.valid:
@@ -550,13 +554,35 @@ class Monitor:
                 continue
             if not self._passed_gate(stock.secid, price, q.pct):
                 continue
-            lines.append(f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}")
+            hit.append((stock, q, price))
             # 基准立刻更新，和安卓「念完就记下来」一致
             self.last_push_price[stock.secid] = price
             self.last_push_pct[stock.secid] = q.pct
 
-        if lines:
-            self.pending.append(("听股", "\n".join(lines), ""))
+        if not hit:
+            return
+
+        # 每个 job 开跑后的第一轮：全部没有基准，会一次性全中。
+        # 这一轮合成一条总览，别在开盘瞬间连响十几声。
+        if not self.baselined:
+            self.baselined = True
+            body = "\n".join(f"{s.label} {fmt_price(p, q.decimals)}  {fmt_pct(q.pct)}"
+                             for s, q, p in hit)
+            self.pending.append((f"听股 一览 {now:%H:%M}", body, ""))
+            return
+
+        if self.split:
+            # 每只单独一条，各自带跳转链接，点哪只开哪只
+            for stock, q, price in hit:
+                self._emit(
+                    f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}",
+                    urgent=True,
+                    url=self._stock_url(q),
+                )
+        else:
+            body = "\n".join(f"{s.label} {fmt_price(p, q.decimals)}  {fmt_pct(q.pct)}"
+                             for s, q, p in hit)
+            self.pending.append(("听股", body, ""))
 
     def _passed_gate(self, code: str, price: float, pct: float) -> bool:
         """和安卓版的播报门槛同一套：变化够大才认作"新基准" """
