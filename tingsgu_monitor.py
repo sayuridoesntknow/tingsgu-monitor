@@ -36,7 +36,10 @@ except Exception:                                   # Windows 上没有 tzdata �
 
 HOSTS = ["push2.eastmoney.com", "82.push2.eastmoney.com"]
 FIELDS = "f1,f2,f3,f4,f6,f12,f13,f14,f18"
-UA = "Mozilla/5.0 (compatible; tingsgu-monitor/1.0)"
+# 用真实浏览器 UA。之前写的 "compatible; tingsgu-monitor" 一看就是机器人，
+# 东财的 WAF 会直接回 502
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 
 # 交易时段的分钟数，和安卓版 Say.kt / iOS 版 Script.swift 完全一致
 OPEN_AUCTION = 9 * 60 + 15      # 555
@@ -129,59 +132,132 @@ class Quote:
         return self.price > 0 or self.pre_close > 0
 
 
-def fetch(secids: list[str]) -> dict[str, Quote]:
-    """东财批量接口。失败换备用域名，两个都挂就返回空字典。"""
-    if not secids:
-        return {}
-    query = (
-        "fltt=2&invt=2&fields=" + FIELDS + "&secids=" + ",".join(secids)
-    )
+def fetch_eastmoney(secids: list[str]) -> dict[str, Quote]:
+    """东财批量接口。两个域名各试两次，都挂就抛出去让调用方换源。"""
+    query = "fltt=2&invt=2&fields=" + FIELDS + "&secids=" + ",".join(secids)
+    last: Exception | None = None
     for host in HOSTS:
-        url = f"https://{host}/api/qt/ulist.np/get?{query}"
-        try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": UA,
-                "Referer": "https://quote.eastmoney.com/",
-            })
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8", "ignore"))
-        except Exception as exc:                    # 网络、解析都可能出问题
-            log(f"  [warn] {host} 取数失败：{type(exc).__name__}: {exc}")
+        for attempt in range(2):
+            url = f"https://{host}/api/qt/ulist.np/get?{query}"
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": UA,
+                    "Referer": "https://quote.eastmoney.com/",
+                    "Accept": "*/*",
+                })
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", "ignore"))
+            except Exception as exc:                # 网络、解析都可能出问题
+                last = exc
+                log(f"  [warn] {host} 第{attempt + 1}次失败：{type(exc).__name__}: {exc}")
+                time.sleep(0.8)
+                continue
+
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff")
+            rows = []
+            if isinstance(diff, list):
+                rows = diff
+            elif isinstance(diff, dict):
+                rows = list(diff.values())
+
+            out: dict[str, Quote] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                code = str(row.get("f12") or "")
+                if not code:
+                    continue
+                price = num(row.get("f2"))
+                pre = num(row.get("f18"))
+                if price <= 0 and pre <= 0:
+                    continue
+                market = int(num(row.get("f13")))
+                secid = f"{market}.{code}"
+                out[secid] = Quote(
+                    secid=secid,
+                    code=code,
+                    name=str(row.get("f14") or ""),
+                    price=price,
+                    pct=num(row.get("f3")),
+                    amount=num(row.get("f6")),
+                    pre_close=pre,
+                    decimals=3 if int(num(row.get("f1"))) == 3 else 2,
+                )
+            if out:
+                return out
+            last = RuntimeError("东财返回空数据")
+    raise last or RuntimeError("东财取数失败")
+
+
+def fetch_tencent(secids: list[str]) -> dict[str, Quote]:
+    """腾讯备用源。换一家供应商，东财整片拦机房 IP 时还能取到。
+
+    返回 `v_sh601231="1~环旭电子~601231~17.16~17.46~...";`，按 `~` 切：
+    3=现价 4=昨收 32=涨跌幅 37=成交额（万元）。
+    """
+    url = "https://qt.gtimg.cn/q=" + ",".join(sym(s) for s in secids)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Referer": "https://gu.qq.com/",
+    })
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = resp.read().decode("gbk", "ignore")
+
+    out: dict[str, Quote] = {}
+    for line in raw.split(";"):
+        line = line.strip()
+        if not line.startswith("v_"):
+            continue
+        head, _, body = line.partition("=")
+        tag = head[2:].strip()                      # sh601231
+        parts = body.strip().strip('"').split("~")
+        if len(parts) < 10:
             continue
 
-        data = (payload or {}).get("data") or {}
-        diff = data.get("diff")
-        rows = []
-        if isinstance(diff, list):
-            rows = diff
-        elif isinstance(diff, dict):
-            rows = list(diff.values())
+        # 不写死下标：先找 14 位时间戳，它后面固定是
+        # +1 涨跌额 / +2 涨跌幅 / +3 最高 / +4 最低 / +5 价量额 / +6 成交量 / +7 成交额(万)
+        t = next((i for i, v in enumerate(parts)
+                  if len(v) == 14 and v.isdigit()), -1)
+        if t < 0 or len(parts) < t + 8:
+            continue
 
-        out: dict[str, Quote] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            code = str(row.get("f12") or "")
-            if not code:
-                continue
-            price = num(row.get("f2"))
-            pre = num(row.get("f18"))
-            if price <= 0 and pre <= 0:
-                continue
-            market = int(num(row.get("f13")))
-            secid = f"{market}.{code}"
-            out[secid] = Quote(
-                secid=secid,
-                code=code,
-                name=str(row.get("f14") or ""),
-                price=price,
-                pct=num(row.get("f3")),
-                amount=num(row.get("f6")),
-                pre_close=pre,
-                decimals=3 if int(num(row.get("f1"))) == 3 else 2,
-            )
-        if out:
-            return out
+        code = parts[2] or tag[2:]
+        market = 1 if tag.startswith("sh") else 0
+        price = num(parts[3])
+        pre = num(parts[4])
+        if price <= 0 and pre <= 0:
+            continue
+        # 小数位直接看原始字符串：ETF 会是 1.234 这种
+        tail = parts[3].split(".")[-1]
+        decimals = 3 if parts[3].count(".") and len(tail) == 3 else 2
+        out[f"{market}.{code}"] = Quote(
+            secid=f"{market}.{code}",
+            code=code,
+            name=parts[1],
+            price=price,
+            pct=num(parts[t + 2]),
+            amount=num(parts[t + 7]) * 10_000,       # 万元 → 元
+            pre_close=pre,
+            decimals=decimals,
+        )
+    if not out:
+        raise RuntimeError("腾讯返回空数据")
+    return out
+
+
+def fetch(secids: list[str]) -> dict[str, Quote]:
+    """东财为主，腾讯兜底。两家都挂才返回空字典。"""
+    if not secids:
+        return {}
+    try:
+        return fetch_eastmoney(secids)
+    except Exception as exc:
+        log(f"  [warn] 东财全部失败（{exc}），改用腾讯")
+    try:
+        return fetch_tencent(secids)
+    except Exception as exc:
+        log(f"  [warn] 腾讯也失败：{type(exc).__name__}: {exc}")
     return {}
 
 

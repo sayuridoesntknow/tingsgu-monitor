@@ -237,6 +237,43 @@ def test_split_push():
           [t[2] for t in p.sent[1:]])
 
 
+def test_tencent_parse():
+    print("腾讯备用源解析（不写死下标，按时间戳定位）")
+    import urllib.request
+    sample = (
+        'v_sh601231="1~环旭电子~601231~17.16~17.46~17.30~123456~60000~63456~17.15~100~'
+        '17.14~200~17.13~300~17.12~400~17.11~500~17.16~100~17.17~200~17.18~300~17.19~400~'
+        '17.20~500~~20261209144300~-0.30~-1.72~17.40~17.05~17.16/1/2~123456~21123~0.51";\n'
+        'v_sz159920="51~恒生ETF华夏~159920~1.234~1.220~1.228~888888~0~0~1.233~100~1.232~200~'
+        '1.231~300~1.230~400~1.229~500~1.234~100~1.235~200~1.236~300~1.237~400~1.238~500~'
+        '~~20261209144300~0.014~1.15~1.240~1.220~1.234/1/2~888888~10988~0.80";'
+    )
+
+    class FakeResp:
+        def __init__(self, d): self.d = d
+        def read(self): return self.d
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=8: FakeResp(sample.encode("gbk"))
+    try:
+        out = tm.fetch_tencent(["1.601231", "0.159920"])
+    finally:
+        urllib.request.urlopen = orig
+
+    check("解析出 2 只", len(out) == 2, len(out))
+    a = out["1.601231"]
+    check("沪市价格", a.price == 17.16, a.price)
+    check("沪市涨跌幅是 -1.72 不是 -0.30", abs(a.pct + 1.72) < 1e-9, a.pct)
+    check("沪市昨收", a.pre_close == 17.46, a.pre_close)
+    check("沪市两位小数", a.decimals == 2, a.decimals)
+    b = out["0.159920"]
+    check("ETF 三位小数", b.decimals == 3, b.decimals)
+    check("ETF 涨跌幅 1.15", abs(b.pct - 1.15) < 1e-9, b.pct)
+    check("深市 secid", b.secid == "0.159920", b.secid)
+
+
 def test_parse_and_format():
     print("格式化")
     check("涨跌幅带正号", tm.fmt_pct(1.234) == "+1.23%")
@@ -251,7 +288,7 @@ def main():
         test_phase, test_cross_high, test_cross_once_per_day, test_no_cross,
         test_pct_alert, test_delta, test_pre_open_price,
         test_scheduled_summary, test_gate, test_round, test_split_push,
-        test_parse_and_format,
+        test_tencent_parse, test_parse_and_format,
     ]:
         fn()
     print()
