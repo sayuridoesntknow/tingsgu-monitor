@@ -44,6 +44,8 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          # 股票清单放 Secret，公开仓库里看不到你关注哪几只
+          CONFIG_JSON: ${{ secrets.CONFIG_JSON }}
           MODE: ${{ github.event.inputs.mode }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: python tingsgu_monitor.py

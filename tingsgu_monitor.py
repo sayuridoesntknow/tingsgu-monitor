@@ -319,10 +319,13 @@ def normalize(raw: dict) -> dict:
 
 class Monitor:
 
-    def __init__(self, cfg: dict, pusher: Pusher, dry_run: bool = False):
+    def __init__(self, cfg: dict, pusher: Pusher, dry_run: bool = False,
+                 sensitive: bool = False):
         self.cfg = cfg
         self.pusher = pusher
         self.dry_run = dry_run
+        # 配置来自 Secret 时，公开仓库的 Actions 日志会被人看到，正文不再打印
+        self.sensitive = sensitive and os.environ.get("VERBOSE", "").lower() not in ("1", "true", "yes")
 
         self.stocks = [Stock(**normalize(s)) for s in cfg.get("stocks", [])]
         self.times = cfg.get("times", [])                  # [{"at":"09:25","text":"..."}] 或 ["09:25"]
@@ -418,8 +421,9 @@ class Monitor:
         lines = self._all_lines(quotes, phase)
         if not lines:
             log("取到了行情，但没有一条可用（停牌 / 代码错 / 字段缺失）")
-            for k, v in quotes.items():
-                log(f"    {k}: valid={getattr(v, 'valid', '?')} "
+            for i, (k, v) in enumerate(quotes.items(), 1):
+                tag = f"#{i}" if self.sensitive else k
+                log(f"    {tag}: valid={getattr(v, 'valid', '?')} "
                     f"price={getattr(v, 'price', '?')} pct={getattr(v, 'pct', '?')}")
             return False
 
@@ -427,8 +431,7 @@ class Monitor:
         title = f"听股 验证 {now:%H:%M}" + (f" · {head}" if head else "")
         log(f"时段={phase}，有效 {len(lines)}/{len(self.stocks)} 只")
         self.pending.clear()
-        self.pending.extend(lines)
-        self._flush(now, force=True, title=title)
+        self._flush(now, force=True, extra=(title, "\n".join(lines), ""))
         return True
 
     # -------------------------------------------------- 条件规则
@@ -550,8 +553,11 @@ class Monitor:
             body = "\n".join(texts)
             full_title = f"{title} {stamp}" if title == "听股" else title
             log(f"{stamp} 推送 → {full_title}")
-            for line in body.split("\n"):
-                log(f"    {line}")
+            if self.sensitive:
+                log(f"    正文 {len(body.split(chr(10)))} 条已隐去（配置来自 Secret；要临时放开设 VERBOSE=1）")
+            else:
+                for line in body.split("\n"):
+                    log(f"    {line}")
             if not self.dry_run:
                 self.pusher.send(full_title, body, urls.get(title, ""))
 
@@ -596,13 +602,25 @@ class Monitor:
 
 # ---------------------------------------------------------------- 入口
 
-def load_config(path: str) -> dict:
+def load_config() -> tuple[dict, str]:
+    """优先读 CONFIG_JSON（GitHub Secret），否则退回仓库里的 config.json。
+
+    用 Secret 存配置，公开仓库里就看不到你关注哪几只股票。
+    """
+    raw = os.environ.get("CONFIG_JSON", "").strip()
+    if raw:
+        try:
+            return json.loads(raw), "CONFIG_JSON（Secret）"
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"CONFIG_JSON 不是合法 JSON：{exc}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.environ.get("CONFIG") or os.path.join(here, "config.json")
     with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+        return json.load(fh), os.path.basename(path)
 
 
-def run_once(cfg: dict, pusher: Pusher, dry: bool) -> int:
-    monitor = Monitor(cfg, pusher, dry_run=dry)
+def run_once(cfg: dict, pusher: Pusher, dry: bool, sensitive: bool = False) -> int:
+    monitor = Monitor(cfg, pusher, dry_run=dry, sensitive=sensitive)
     log(f"一次性检查：{len(monitor.stocks)} 只股票，时段 {phase_of(now_cn())}")
     ok = monitor.snapshot(now_cn())
     if not ok:
@@ -611,8 +629,8 @@ def run_once(cfg: dict, pusher: Pusher, dry: bool) -> int:
     return 0
 
 
-def run_session(cfg: dict, pusher: Pusher, dry: bool) -> None:
-    monitor = Monitor(cfg, pusher, dry_run=dry)
+def run_session(cfg: dict, pusher: Pusher, dry: bool, sensitive: bool = False) -> None:
+    monitor = Monitor(cfg, pusher, dry_run=dry, sensitive=sensitive)
 
     # 一次 job 最多跑 6 小时，撑不住一整天。上午场 11:35 收，下午场 15:10 收。
     start = now_cn()
@@ -643,18 +661,29 @@ def main() -> None:
     dry = "--dry-run" in args or os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
     once = "--once" in args or os.environ.get("MODE", "") == "once"
 
-    here = os.path.dirname(os.path.abspath(__file__))
-    cfg_path = os.environ.get("CONFIG") or os.path.join(here, "config.json")
-    cfg = load_config(cfg_path)
+    cfg, source = load_config()
+    log(f"配置来源：{source}")
+
+    stocks = cfg.get("stocks") or []
+    if not stocks:
+        raise SystemExit("配置里一只股票都没有：检查 CONFIG_JSON Secret 或 config.json")
+
+    sensitive = source.startswith("CONFIG_JSON")
+    if sensitive and os.environ.get("GITHUB_ACTIONS"):
+        # 让 GitHub 把昵称在日志里自动替换成 ***，万一别处漏打印也不至于暴露
+        for s in stocks:
+            alias = str(s.get("alias") or "").strip()
+            if alias:
+                print(f"::add-mask::{alias}", flush=True)
 
     pusher = Pusher(cfg.get("push", {}))
     if not pusher.configured and not dry:
         log("[warn] BARK_KEY / NTFY_TOPIC / WEBHOOK_URL 都没配，这次只打印")
 
     if once:
-        sys.exit(run_once(cfg, pusher, dry))
+        sys.exit(run_once(cfg, pusher, dry, sensitive))
     else:
-        run_session(cfg, pusher, dry)
+        run_session(cfg, pusher, dry, sensitive)
 
 
 if __name__ == "__main__":

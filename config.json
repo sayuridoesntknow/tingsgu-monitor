@@ -1,19 +1,7 @@
 {
-  "stocks": [
-    {
-      "code": "601231",
-      "market": 1,
-      "alias": "环旭",
-      "decimals": 2,
-      "pctAlert": 3.0,
-      "priceHigh": 0,
-      "priceLow": 0,
-      "highNote": "",
-      "lowNote": "",
-      "deltaUp": 0.3,
-      "deltaDown": 0.3
-    }
-  ],
+  "_说明": "本文件只是模板。真实配置请放进 GitHub Secret「CONFIG_JSON」，内容就是下面这整段 JSON（把 stocks 填上）。CONFIG_JSON 一旦存在，本文件会被完全忽略。这样公开仓库里看不到你关注哪几只股票。",
+
+  "stocks": [],
 
   "times": [
     { "at": "09:25", "text": "" },

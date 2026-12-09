@@ -40,18 +40,56 @@ git push -u origin main
 
 注意 `.github/workflows/monitor.yml` 要在这个新仓库的**根目录**，它现在就在 `monitor/` 根下，直接推即可。
 
-### 3. 配 key，然后手动跑一次
+### 3. 配两个 Secret，然后手动跑一次
 
 仓库 → **Settings → Secrets and variables → Actions → New repository secret**
 
 | Name | Value |
 |---|---|
 | `BARK_KEY` | 第 1 步拿到的那段 |
+| `CONFIG_JSON` | 你的完整配置 JSON（见下） |
+
+**为什么要放 Secret**：仓库是公开的，`config.json` 里写什么全世界都能看到，
+等于公开你的持仓。所以真实配置放 `CONFIG_JSON`，仓库里的 `config.json` 只是空模板。
+
+`CONFIG_JSON` 的内容就是把下面这段填好、整段粘进去（一个字符都不能少，包括最外层花括号）：
+
+```json
+{
+  "stocks": [
+    { "code": "601231", "market": 1, "alias": "环旭", "decimals": 2,
+      "pctAlert": 3.0, "priceHigh": 0, "priceLow": 0,
+      "highNote": "", "lowNote": "",
+      "deltaUp": 0.3, "deltaDown": 0.3 }
+  ],
+  "times": [
+    { "at": "09:25", "text": "" },
+    { "at": "09:35", "text": "" },
+    { "at": "11:30", "text": "" },
+    { "at": "13:05", "text": "" },
+    { "at": "14:50", "text": "" },
+    { "at": "15:05", "text": "" }
+  ],
+  "deltaPrice": 0.1,
+  "deltaPct": 0,
+  "flushSec": 60,
+  "pollSec": 30,
+  "push": { "group": "听股", "level": "timeSensitive", "sound": "alarm" }
+}
+```
+
+> `CONFIG_JSON` 一旦存在，仓库里的 `config.json` 会被**完全忽略**。
+> 以后改股票只改 Secret，不用提交代码。
 
 然后 **Actions → 听股监测 → Run workflow**：
 
-- 第一次先勾 `dry_run = true`，`mode = once`。看日志里打印的推送内容对不对，不会真发到手机。
+- 第一次先勾 `dry_run = true`，`mode = once`。会推一条**全量快照**（标题带「验证」），
+  只看不发，日志里能看到价格对不对。
 - 确认没问题，再跑一次 `dry_run = false`，手机应该立刻收到一条。
+
+> 用 Secret 之后，日志里的**正文会被隐去**（只留条数），因为公开仓库的 Actions 日志谁都能看。
+> 想临时看到内容，在 workflow 里加 `VERBOSE: "1"`，看完记得删掉。
+> 真要确认内容，直接看手机通知更省事。
 
 跑通了就不用管了，周一到周五 09:00 和 12:30（北京时间）会自动开工。
 
@@ -72,7 +110,7 @@ git push -u origin main
 
 ---
 
-## 配置 `config.json`
+## 配置：`CONFIG_JSON` Secret（或本地 `config.json`）
 
 ```json
 {
