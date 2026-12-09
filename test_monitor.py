@@ -170,6 +170,35 @@ def test_gate():
     check("动 0.15 过门槛", m._passed_gate("1.601231", 10.15, 1.2))
 
 
+def test_round():
+    print("轮播：门槛 2 个百分点，涨跌幅每再动 2 点就再报一次")
+    cfg = {
+        "stocks": [{"code": "601231", "market": 1, "alias": "环旭", "decimals": 2}],
+        "times": [], "deltaPrice": 0, "deltaPct": 2.0,
+        "flushSec": 0, "pollSec": 1, "push": {},
+    }
+    p = FakePusher()
+    m = tm.Monitor(cfg, p, dry_run=False)
+    m.day = "2026-12-09"
+
+    def round_at(hh, mm, pct):
+        q = {"1.601231": quote("601231", 10.0, pct)}
+        m._check_round(datetime(2026, 12, 9, hh, mm, tzinfo=tm.CN_TZ), q, "trading")
+        m._flush(datetime(2026, 12, 9, hh, mm, tzinfo=tm.CN_TZ), force=True)
+
+    round_at(9, 31, 0.5)     # 首次没有基准，先报一次立基准
+    check("首轮报 1 条", len(p.sent) == 1, len(p.sent))
+    round_at(9, 32, 1.9)     # 只动了 1.4 点，不够
+    check("动 1.4 点不报", len(p.sent) == 1, len(p.sent))
+    round_at(9, 33, 2.6)     # 相对 0.5 动了 2.1 点，报
+    check("动 2.1 点再报一次", len(p.sent) == 2, len(p.sent))
+    round_at(9, 34, 4.4)     # 相对 2.6 动了 1.8 点，不够
+    check("动 1.8 点不报", len(p.sent) == 2, len(p.sent))
+    round_at(9, 35, 5.0)     # 相对 2.6 动了 2.4 点，报
+    check("动 2.4 点报第三次", len(p.sent) == 3, len(p.sent))
+    check("一天报了多次（不是只报一次）", len(p.sent) == 3, len(p.sent))
+
+
 def test_parse_and_format():
     print("格式化")
     check("涨跌幅带正号", tm.fmt_pct(1.234) == "+1.23%")
@@ -183,7 +212,7 @@ def main():
     for fn in [
         test_phase, test_cross_high, test_cross_once_per_day, test_no_cross,
         test_pct_alert, test_delta, test_pre_open_price,
-        test_scheduled_summary, test_gate, test_parse_and_format,
+        test_scheduled_summary, test_gate, test_round, test_parse_and_format,
     ]:
         fn()
     print()

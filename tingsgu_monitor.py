@@ -368,6 +368,9 @@ class Monitor:
         # 盘前和休市不判穿越/异动：那时的"现价"还是上一个交易日的，判了就是假信号
         if phase not in ("pre_open", "off_day"):
             self._check_rules(now, quotes, phase)
+        # 安卓版的主循环：竞价和盘中每轮都过一遍，达门槛的念，没动的跳过
+        if phase in ("auction", "trading"):
+            self._check_round(now, quotes, phase)
         self._flush(now)
         self._check_holiday(now, phase, quotes)
         return True
@@ -499,12 +502,32 @@ class Monitor:
                         url=self._stock_url(q),
                     )
 
-            # 4) 门槛：价格和涨跌幅都没怎么动，就不更新基准，也不报
-            if self._passed_gate(stock.secid, price, q.pct):
-                self.last_push_price[stock.secid] = price
-                self.last_push_pct[stock.secid] = q.pct
-
             self.prev_price[stock.secid] = q.price
+
+    def _check_round(self, now: datetime, quotes: dict[str, Quote], phase: str) -> None:
+        """安卓版的主循环：每轮遍历全部自选股，达门槛的念一句，没动的跳过。
+
+        门槛比的是「上一次真的播出去的数值」，所以涨跌幅从 2% 走到 4% 会再报一次、
+        走到 6% 再报一次，一天可以报很多次。这和「当天只报一次」的个股异动
+        （pct_alert，对应安卓的 changePct）是两回事，后者默认关闭。
+        """
+        lines: list[str] = []
+        for stock in self.stocks:
+            q = quotes.get(stock.secid)
+            if not q or not q.valid:
+                continue
+            price = self._display_price(q, phase)
+            if price <= 0:
+                continue
+            if not self._passed_gate(stock.secid, price, q.pct):
+                continue
+            lines.append(f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}")
+            # 基准立刻更新，和安卓「念完就记下来」一致
+            self.last_push_price[stock.secid] = price
+            self.last_push_pct[stock.secid] = q.pct
+
+        if lines:
+            self.pending.append(("听股", "\n".join(lines), ""))
 
     def _passed_gate(self, code: str, price: float, pct: float) -> bool:
         """和安卓版的播报门槛同一套：变化够大才认作"新基准" """
