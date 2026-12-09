@@ -666,7 +666,15 @@ def main() -> None:
 
     stocks = cfg.get("stocks") or []
     if not stocks:
-        raise SystemExit("配置里一只股票都没有：检查 CONFIG_JSON Secret 或 config.json")
+        hint = ""
+        if source == "config.json":
+            hint = ("\n  → 说明 CONFIG_JSON 这个 Secret 没生效。常见原因："
+                    "\n    1) 还没建；2) 建到了 Variables 标签页而不是 Secrets；"
+                    "\n    3) 名字拼错（必须全大写 CONFIG_JSON）；4) 建完没重新 Run workflow。")
+        else:
+            hint = ("\n  → Secret 读到了，但里面 stocks 是空数组，或者 JSON 结构不对"
+                    "（注意最外层要有花括号）。")
+        raise SystemExit(f"配置里一只股票都没有（来源：{source}）{hint}")
 
     sensitive = source.startswith("CONFIG_JSON")
     if sensitive and os.environ.get("GITHUB_ACTIONS"):
