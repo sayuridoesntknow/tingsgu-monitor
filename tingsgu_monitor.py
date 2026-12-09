@@ -282,7 +282,9 @@ class Pusher:
 class Stock:
     code: str
     market: int = 1
+    name: str = ""
     alias: str = ""
+    enabled: bool = True
     decimals: int = 2
     pct_alert: float = 0.0        # 涨跌幅达到这个数提醒一次（当天只一次）
     price_high: float = 0.0       # 上破提醒
@@ -298,11 +300,12 @@ class Stock:
 
     @property
     def label(self) -> str:
-        return self.alias or self.code
+        return self.alias or self.name or self.code
 
 
 # 配置里写 camelCase 也认，省得对着文档改字段名
 KEY_ALIASES = {
+    # 本项目的 camelCase
     "pctAlert": "pct_alert",
     "priceHigh": "price_high",
     "priceLow": "price_low",
@@ -310,11 +313,32 @@ KEY_ALIASES = {
     "lowNote": "low_note",
     "deltaUp": "delta_up",
     "deltaDown": "delta_down",
+    # PC 版 state.json 用 PascalCase，字段名也不一样
+    "Code": "code", "Market": "market", "Name": "name", "Alias": "alias",
+    "Enabled": "enabled", "Decimals": "decimals",
+    "PriceHigh": "price_high", "PriceLow": "price_low",
+    "HighNote": "high_note", "LowNote": "low_note",
+    "ChangePct": "pct_alert",     # PC 的「涨跌幅」＝ 当天只报一次的异动
+    "RiseAmt": "delta_up",        # PC 的「涨额」
+    "FallAmt": "delta_down",      # PC 的「跌额」
+}
+
+# Stock 认识的字段；其余（Secid / HasRule / AlertOn / bigOrder…）直接丢掉，
+# 免得 PC 的只读计算属性把构造器撑爆
+STOCK_FIELDS = {
+    "code", "market", "name", "alias", "enabled", "decimals",
+    "pct_alert", "price_high", "price_low", "high_note", "low_note",
+    "delta_up", "delta_down",
 }
 
 
 def normalize(raw: dict) -> dict:
-    return {KEY_ALIASES.get(k, k): v for k, v in raw.items()}
+    out = {}
+    for k, v in raw.items():
+        k2 = KEY_ALIASES.get(k, k)
+        if k2 in STOCK_FIELDS:
+            out[k2] = v
+    return out
 
 
 class Monitor:
@@ -327,10 +351,15 @@ class Monitor:
         # 配置来自 Secret 时，公开仓库的 Actions 日志会被人看到，正文不再打印
         self.sensitive = sensitive and os.environ.get("VERBOSE", "").lower() not in ("1", "true", "yes")
 
-        self.stocks = [Stock(**normalize(s)) for s in cfg.get("stocks", [])]
+        parsed = [Stock(**normalize(s)) for s in cfg.get("stocks", [])]
+        # 和两端一致：Enabled=false 的股票完全静默，不参与轮播也不提醒
+        self.stocks = [s for s in parsed if s.code and s.enabled]
         self.times = cfg.get("times", [])                  # [{"at":"09:25","text":"..."}] 或 ["09:25"]
         self.flush_sec = int(cfg.get("flushSec", 60))
-        self.poll_sec = int(cfg.get("pollSec", 30))
+        raw_poll = int(cfg.get("pollSec", 30))
+        self.poll_sec = max(15, raw_poll)
+        if raw_poll < 15:
+            log(f"pollSec={raw_poll} 太快（PC 的 PollSec 是界面刷新频率），云端按 15 秒跑")
         self.delta_price = float(cfg.get("deltaPrice", 0.0))
         self.delta_pct = float(cfg.get("deltaPct", 0.0))
 
@@ -625,6 +654,49 @@ class Monitor:
 
 # ---------------------------------------------------------------- 入口
 
+def normalize_config(raw) -> dict:
+    """把三种来源统一成同一套结构，省得手工转格式：
+
+    - 本项目原生：{"stocks": [...], "deltaPct": 2, ...}
+    - PC 版 state.json：{"Items": [...], "Settings": {"DeltaPct": 2}, "Alerts": [...]}
+    - 安卓导出：直接是 items 数组，或 {"items": [...]}
+    """
+    if isinstance(raw, list):
+        return {"stocks": raw}
+    if not isinstance(raw, dict):
+        raise SystemExit("配置必须是 JSON 对象或数组")
+
+    # ---- PC 版 state.json ----
+    if "Items" in raw and "stocks" not in raw:
+        st = raw.get("Settings") or {}
+        cfg: dict = {"stocks": raw.get("Items") or []}
+        for src, dst in (("DeltaPct", "deltaPct"), ("DeltaPrice", "deltaPrice"),
+                         ("IntervalSec", "flushSec"), ("PollSec", "pollSec")):
+            if src in st:
+                cfg[dst] = st[src]
+        # PC 的「时间点提醒」（「五分钟后开盘啦」这类）直接当定时全量用
+        if st.get("AlertsEnabled", True):
+            times = []
+            for a in raw.get("Alerts") or []:
+                if not a.get("Enabled", True):
+                    continue
+                times.append({
+                    "at": f"{int(a.get('Hour', 0)):02d}:{int(a.get('Minute', 0)):02d}",
+                    "text": str(a.get("Text") or ""),
+                })
+            if times:
+                cfg["times"] = times
+        return cfg
+
+    # ---- 安卓 SharedPreferences 里的 items ----
+    if "items" in raw and "stocks" not in raw:
+        cfg = dict(raw)
+        cfg["stocks"] = cfg.pop("items")
+        return cfg
+
+    return raw
+
+
 def load_config() -> tuple[dict, str]:
     """优先读 CONFIG_JSON（GitHub Secret），否则退回仓库里的 config.json。
 
@@ -633,13 +705,13 @@ def load_config() -> tuple[dict, str]:
     raw = os.environ.get("CONFIG_JSON", "").strip()
     if raw:
         try:
-            return json.loads(raw), "CONFIG_JSON（Secret）"
+            return normalize_config(json.loads(raw)), "CONFIG_JSON（Secret）"
         except json.JSONDecodeError as exc:
             raise SystemExit(f"CONFIG_JSON 不是合法 JSON：{exc}")
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.environ.get("CONFIG") or os.path.join(here, "config.json")
     with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh), os.path.basename(path)
+        return normalize_config(json.load(fh)), os.path.basename(path)
 
 
 def run_once(cfg: dict, pusher: Pusher, dry: bool, sensitive: bool = False) -> int:

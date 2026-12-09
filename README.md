@@ -171,6 +171,48 @@ git push -u origin main
 
 ---
 
+## 配置格式：三种都认，不用手工转
+
+`CONFIG_JSON` 里直接粘下面任意一种都行：
+
+| 来源 | 长什么样 |
+|---|---|
+| 本项目原生（推荐） | `{"stocks":[...], "deltaPct":2}` |
+| **PC 版 `state.json`** | `{"Items":[...], "Settings":{...}, "Alerts":[...]}`，整个文件原样粘 |
+| 安卓导出 | `[{"code":"601231",...}, ...]`，就是 `items` 数组 |
+
+从 PC 导入时自动做这些映射：
+
+- `Code / Market / Alias / Decimals` → 同名字段
+- `ChangePct` → `pctAlert`（**当天一次**的异动）
+- `RiseAmt / FallAmt` → `deltaUp / deltaDown`（较上次播报的涨跌额）
+- `Settings.DeltaPct / DeltaPrice` → 播报门槛
+- `Settings.IntervalSec` → `flushSec`
+- `Alerts` → `times`（「五分钟后开盘啦」这类到点推一句）
+- `Enabled: false` → **完全跳过**，和两端行为一致
+- `Secid / HasRule` 这类只读计算属性直接丢掉
+
+`pollSec` 强制不低于 15 秒——PC 的 `PollSec=5` 是界面刷新频率，照搬到云端一天三千多次请求，容易被东财限流。
+
+### 安卓和 PC 之间并不互通
+
+顺带说清楚一件容易踩的事：**两端存储格式不通，也没有导入/导出功能。**
+
+- **PC**：`%APPDATA%\TingGu\state.json`，`{"Items":[...], "Settings":{...}}`，PascalCase
+- **安卓**：`/data/data/com.tingsgu.app/shared_prefs/tingsgu.xml`，键 `items` 的值是一段 JSON **字符串**，camelCase
+- 字段也不完全对应：PC 用 `RiseAmt / FallAmt`，安卓叫 `deltaUp / deltaDown`；安卓多出 `bigOrder*`（大单提醒），PC 没有
+
+所以两边的自选股各改各的，改了一边另一边不会跟着变。云端这套是**唯一的汇合点**。
+
+从安卓导出（debug 包可直接 `run-as`）：
+
+```bash
+adb exec-out run-as com.tingsgu.app cat shared_prefs/tingsgu.xml > tg.xml
+python -c "import re,html; s=open('tg.xml',encoding='utf-8').read(); m=re.search(r'name=\"items\">(.*?)</string>', s, re.S); print(html.unescape(m.group(1)))"
+```
+
+输出的数组可以直接当 `CONFIG_JSON` 粘进去。
+
 ## 几个必须知道的坑
 
 - **cron 会延迟**。GitHub 的定时任务在整点附近经常晚几分钟到十几分钟。
