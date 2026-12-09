@@ -1,0 +1,3 @@
+# 统一用 LF。脚本要跑在 Linux 的 Actions 上，
+# Windows 默认的 CRLF 会让 YAML 和 Python 在某些情况下出怪问题。
+* text=auto eol=lf
