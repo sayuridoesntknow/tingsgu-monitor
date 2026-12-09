@@ -384,19 +384,52 @@ class Monitor:
             if text:
                 self._emit(text)
                 continue
-            lines = []
-            for stock in self.stocks:
-                q = quotes.get(stock.secid)
-                if not q or not q.valid:
-                    continue
-                price = self._display_price(q, phase)
-                if price <= 0:
-                    continue
-                lines.append(f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}")
+            lines = self._all_lines(quotes, phase)
             if lines:
                 head = PREFIX.get(phase, "")
                 title = f"听股 {hhmm}" + (f" · {head}" if head else "")
                 self._emit("\n".join(lines), title=title, urgent=True)
+
+    def _all_lines(self, quotes: dict[str, Quote], phase: str) -> list[str]:
+        """把每只有效股票拼成一行「名字 价格  涨跌幅」。"""
+        lines = []
+        for stock in self.stocks:
+            q = quotes.get(stock.secid)
+            if not q or not q.valid:
+                continue
+            price = self._display_price(q, phase)
+            if price <= 0:
+                continue
+            lines.append(f"{stock.label} {fmt_price(price, q.decimals)}  {fmt_pct(q.pct)}")
+        return lines
+
+    def snapshot(self, now: datetime) -> bool:
+        """验证用：不看任何规则，直接推一条全量快照。
+
+        --once 的价值是「确认取数、解析、格式、推送链路都通」，而不是「等规则恰好触发」。
+        规则没到点是常态，拿它验证等于什么都没验。
+        """
+        quotes = fetch([s.secid for s in self.stocks])
+        if not quotes:
+            log(f"{now:%H:%M:%S} 没取到行情")
+            return False
+
+        phase = phase_of(now)
+        lines = self._all_lines(quotes, phase)
+        if not lines:
+            log("取到了行情，但没有一条可用（停牌 / 代码错 / 字段缺失）")
+            for k, v in quotes.items():
+                log(f"    {k}: valid={getattr(v, 'valid', '?')} "
+                    f"price={getattr(v, 'price', '?')} pct={getattr(v, 'pct', '?')}")
+            return False
+
+        head = PREFIX.get(phase, "")
+        title = f"听股 验证 {now:%H:%M}" + (f" · {head}" if head else "")
+        log(f"时段={phase}，有效 {len(lines)}/{len(self.stocks)} 只")
+        self.pending.clear()
+        self.pending.extend(lines)
+        self._flush(now, force=True, title=title)
+        return True
 
     # -------------------------------------------------- 条件规则
 
@@ -571,8 +604,7 @@ def load_config(path: str) -> dict:
 def run_once(cfg: dict, pusher: Pusher, dry: bool) -> int:
     monitor = Monitor(cfg, pusher, dry_run=dry)
     log(f"一次性检查：{len(monitor.stocks)} 只股票，时段 {phase_of(now_cn())}")
-    ok = monitor.tick()
-    monitor._flush(now_cn(), force=True)
+    ok = monitor.snapshot(now_cn())
     if not ok:
         log("取不到行情。手动测试时返回非零，好在 Actions 里一眼看出是红的。")
         return 1
