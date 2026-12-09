@@ -132,6 +132,25 @@ class Quote:
         return self.price > 0 or self.pre_close > 0
 
 
+def guess_decimals(code: str) -> int:
+    """新浪/腾讯不提供小数位，按代码段推（和安卓版 Sources.kt 一致）：
+
+    11x/12x 可转债、5xxxxx 沪市基金、15x/16x/18x 深市基金 → 3 位；其余 2 位。
+    """
+    if code.startswith(("11", "12")):
+        return 3
+    if code.startswith(("5", "15", "16", "18")):
+        return 3
+    return 2
+
+
+def pct_of(price: float, pre_close: float) -> float:
+    """涨跌幅用现价和昨收自己算，不依赖各家字段——口径最稳（安卓版同款做法）。"""
+    if pre_close > 0 and price > 0:
+        return (price - pre_close) / pre_close * 100
+    return 0.0
+
+
 def fetch_eastmoney(secids: list[str]) -> dict[str, Quote]:
     """东财批量接口。两个域名各试两次，都挂就抛出去让调用方换源。"""
     query = "fltt=2&invt=2&fields=" + FIELDS + "&secids=" + ",".join(secids)
@@ -190,6 +209,57 @@ def fetch_eastmoney(secids: list[str]) -> dict[str, Quote]:
     raise last or RuntimeError("东财取数失败")
 
 
+def fetch_sina(secids: list[str]) -> dict[str, Quote]:
+    """新浪备用源。必须带 finance.sina.com.cn 的 Referer，否则直接 403。
+
+    返回 `var hq_str_sh601231="环旭电子,17.300,17.460,17.160,...";`
+    字段：0 名称 / 1 今开 / 2 昨收 / 3 现价 / 4 最高 / 5 最低 / 8 成交量(股) / 9 成交额(元)
+    """
+    url = "https://hq.sinajs.cn/list=" + ",".join(sym(s) for s in secids)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Referer": "https://finance.sina.com.cn",
+    })
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = resp.read().decode("gbk", "ignore")
+
+    out: dict[str, Quote] = {}
+    for line in raw.split(";"):
+        i = line.find('="')
+        if i < 0:
+            continue
+        body = line[i + 2:].strip().rstrip('"')
+        if not body:
+            continue
+        f = body.split(",")
+        if len(f) < 10:
+            continue
+        tag = line[:i]
+        code = tag[tag.rfind("hq_str_") + 7:] if "hq_str_" in tag else ""
+        if code[:2] in ("sh", "sz"):
+            code = code[2:]
+        if not code:
+            continue
+        market = 1 if "hq_str_sh" in tag else 0
+        pre = num(f[2])
+        price = num(f[3])
+        if price <= 0 and pre <= 0:
+            continue
+        out[f"{market}.{code}"] = Quote(
+            secid=f"{market}.{code}",
+            code=code,
+            name=f[0],
+            price=price,
+            pct=pct_of(price, pre),
+            amount=num(f[9]),
+            pre_close=pre,
+            decimals=guess_decimals(code),
+        )
+    if not out:
+        raise RuntimeError("新浪返回空数据")
+    return out
+
+
 def fetch_tencent(secids: list[str]) -> dict[str, Quote]:
     """腾讯备用源。换一家供应商，东财整片拦机房 IP 时还能取到。
 
@@ -215,8 +285,9 @@ def fetch_tencent(secids: list[str]) -> dict[str, Quote]:
         if len(parts) < 10:
             continue
 
-        # 不写死下标：先找 14 位时间戳，它后面固定是
-        # +1 涨跌额 / +2 涨跌幅 / +3 最高 / +4 最低 / +5 价量额 / +6 成交量 / +7 成交额(万)
+        # 时间戳后面固定是 +1 涨跌额 / +2 涨跌幅 / +3 最高 / +4 最低 /
+        # +5 价量额 / +6 成交量 / +7 成交额(万)。只用来取成交额，
+        # 涨跌幅一律自己算，免得字段错位（第一版就栽在这）。
         t = next((i for i, v in enumerate(parts)
                   if len(v) == 14 and v.isdigit()), -1)
         if t < 0 or len(parts) < t + 8:
@@ -228,18 +299,15 @@ def fetch_tencent(secids: list[str]) -> dict[str, Quote]:
         pre = num(parts[4])
         if price <= 0 and pre <= 0:
             continue
-        # 小数位直接看原始字符串：ETF 会是 1.234 这种
-        tail = parts[3].split(".")[-1]
-        decimals = 3 if parts[3].count(".") and len(tail) == 3 else 2
         out[f"{market}.{code}"] = Quote(
             secid=f"{market}.{code}",
             code=code,
             name=parts[1],
             price=price,
-            pct=num(parts[t + 2]),
+            pct=pct_of(price, pre),
             amount=num(parts[t + 7]) * 10_000,       # 万元 → 元
             pre_close=pre,
-            decimals=decimals,
+            decimals=guess_decimals(code),
         )
     if not out:
         raise RuntimeError("腾讯返回空数据")
@@ -247,17 +315,20 @@ def fetch_tencent(secids: list[str]) -> dict[str, Quote]:
 
 
 def fetch(secids: list[str]) -> dict[str, Quote]:
-    """东财为主，腾讯兜底。两家都挂才返回空字典。"""
+    """东财 → 新浪 → 腾讯，和安卓版同一个顺序。三家全挂才返回空字典。"""
     if not secids:
         return {}
-    try:
-        return fetch_eastmoney(secids)
-    except Exception as exc:
-        log(f"  [warn] 东财全部失败（{exc}），改用腾讯")
-    try:
-        return fetch_tencent(secids)
-    except Exception as exc:
-        log(f"  [warn] 腾讯也失败：{type(exc).__name__}: {exc}")
+    for name, fn in (("东财", fetch_eastmoney),
+                     ("新浪", fetch_sina),
+                     ("腾讯", fetch_tencent)):
+        try:
+            quotes = fn(secids)
+            if quotes:
+                return quotes
+            log(f"  [warn] {name}返回空数据")
+        except Exception as exc:
+            log(f"  [warn] {name}失败：{type(exc).__name__}: {exc}")
+    log("  [warn] 三个数据源全部失败")
     return {}
 
 

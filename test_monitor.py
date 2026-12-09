@@ -265,13 +265,54 @@ def test_tencent_parse():
     check("解析出 2 只", len(out) == 2, len(out))
     a = out["1.601231"]
     check("沪市价格", a.price == 17.16, a.price)
-    check("沪市涨跌幅是 -1.72 不是 -0.30", abs(a.pct + 1.72) < 1e-9, a.pct)
+    check("涨跌幅自己算 = -1.72%", tm.fmt_pct(a.pct) == "-1.72%", tm.fmt_pct(a.pct))
     check("沪市昨收", a.pre_close == 17.46, a.pre_close)
     check("沪市两位小数", a.decimals == 2, a.decimals)
     b = out["0.159920"]
     check("ETF 三位小数", b.decimals == 3, b.decimals)
-    check("ETF 涨跌幅 1.15", abs(b.pct - 1.15) < 1e-9, b.pct)
+    check("ETF 涨跌幅 = +1.15%", tm.fmt_pct(b.pct) == "+1.15%", tm.fmt_pct(b.pct))
     check("深市 secid", b.secid == "0.159920", b.secid)
+
+
+def test_sina_parse():
+    print("新浪备用源解析")
+    import urllib.request
+    sample = (
+        'var hq_str_sh601231="环旭电子,17.300,17.460,17.160,17.400,17.050,'
+        '17.150,17.160,12345600,211234567.000,60000,63456,'
+        '17.150,100,17.140,200,17.130,300,17.120,400,17.110,500,'
+        '17.160,100,17.170,200,17.180,300,17.190,400,17.200,500,'
+        '2026-12-09,14:43:00,00";\n'
+        'var hq_str_sz159920="恒生ETF华夏,1.228,1.220,1.234,1.240,1.220,'
+        '1.233,1.234,88888800,109876543.000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'
+        '2026-12-09,14:43:00,00";\n'
+        'var hq_str_sz002445="";'
+    )
+
+    class FakeResp:
+        def __init__(self, d): self.d = d
+        def read(self): return self.d
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=8: FakeResp(sample.encode("gbk"))
+    try:
+        out = tm.fetch_sina(["1.601231", "0.159920", "0.002445"])
+    finally:
+        urllib.request.urlopen = orig
+
+    check("空字符串的股票被丢掉", len(out) == 2, len(out))
+    a = out["1.601231"]
+    check("名称", a.name == "环旭电子", a.name)
+    check("现价 17.16", a.price == 17.16, a.price)
+    check("涨跌幅 -1.72%", tm.fmt_pct(a.pct) == "-1.72%", tm.fmt_pct(a.pct))
+    check("成交额取第 9 字段（元）", a.amount == 211234567.0, a.amount)
+    check("沪市两位小数", a.decimals == 2, a.decimals)
+    b = out["0.159920"]
+    check("深市 secid", b.secid == "0.159920", b.secid)
+    check("基金三位小数", b.decimals == 3, b.decimals)
+    check("基金涨跌幅 +1.15%", tm.fmt_pct(b.pct) == "+1.15%", tm.fmt_pct(b.pct))
 
 
 def test_parse_and_format():
@@ -288,7 +329,7 @@ def main():
         test_phase, test_cross_high, test_cross_once_per_day, test_no_cross,
         test_pct_alert, test_delta, test_pre_open_price,
         test_scheduled_summary, test_gate, test_round, test_split_push,
-        test_tencent_parse, test_parse_and_format,
+        test_tencent_parse, test_sina_parse, test_parse_and_format,
     ]:
         fn()
     print()
