@@ -516,6 +516,7 @@ class Monitor:
         self.fired: dict[str, set[str]] = {}
         self.pending: list[tuple[str, str, str]] = []   # (标题, 正文, 链接)
         self.last_flush = 0.0
+        self.push_count = 0                              # 本次会话发出去的通知条数
         self.fired_times: set[str] = set()
         self.amount_hist: list[float] = []
         self.stale_count = 0
@@ -785,6 +786,7 @@ class Monitor:
                     log(f"    {line}")
             if not self.dry_run:
                 self.pusher.send(full_title, body, urls.get(title, ""))
+            self.push_count += 1
 
     # -------------------------------------------------- 休市判定
 
@@ -906,7 +908,13 @@ def run_session(cfg: dict, pusher: Pusher, dry: bool, sensitive: bool = False) -
     end_at = str(cfg.get("end") or default_end)
     eh, em = (int(x) for x in end_at.split(":"))
 
-    log(f"开始盯盘：{len(monitor.stocks)} 只，每 {monitor.poll_sec}s 一次，{end_at} 收工")
+    left = eh * 60 + em - (start.hour * 60 + start.minute)
+    if left <= 0:
+        log(f"现在 {start:%H:%M}，已经过了收工时间 {end_at}，这次不跑")
+        return
+
+    log(f"{start:%H:%M} 开始盯盘：{len(monitor.stocks)} 只，每 {monitor.poll_sec}s 一次，"
+        f"{end_at} 收工（还有 {left} 分钟）")
 
     while True:
         now = now_cn()
@@ -922,6 +930,7 @@ def run_session(cfg: dict, pusher: Pusher, dry: bool, sensitive: bool = False) -
         time.sleep(monitor.poll_sec)
 
     monitor._flush(now_cn(), force=True)
+    log(f"{now_cn():%H:%M} 收工：本次共推送 {monitor.push_count} 条")
 
 
 def main() -> None:
