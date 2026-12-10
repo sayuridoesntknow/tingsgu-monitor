@@ -273,3 +273,55 @@ python tingsgu_monitor.py --once --dry-run   # 真抓一次，只打印不推送
   推送这条路可以同时留着当兜底。
 
 戴耳机时，iOS 的「播报通知」会把 Bark 推来的通知念出来——等于白捡一个语音播报。
+
+## 备用触发：外部 cron 服务（2026-12-10 加）
+
+GitHub 自己的 `schedule` 对本仓库**完全不工作**（连续两天 `event=schedule` 计数为 0，
+工作流状态 active、默认分支 main、仓库 public 都排查过）。但 `workflow_dispatch`
+接口是通的——手动点的每一次都成功。所以把「到点」这件事交给外部 cron。
+
+链路：
+
+```
+cron-job.org（09:03 / 12:33 北京时间，周一到周五）
+  → POST /repos/<owner>/<repo>/actions/workflows/monitor.yml/dispatches
+  → GitHub Actions 起一个 session job
+  → 抓行情 → Bark 推送
+```
+
+### 需要的凭据
+
+一个 **fine-grained PAT**，权限只要两项：
+
+- Repository access：只勾 `tingsgu-monitor`
+- Permissions → Repository permissions → **Actions: Read and write**（其余全 No access）
+- 有效期建议 1 年
+
+这个 token 只能「触发一次工作流」，读不到代码、改不了仓库，泄了也就是多跑几次。
+
+### 请求长这样
+
+```
+POST https://api.github.com/repos/sayuridoesntknow/tingsgu-monitor/actions/workflows/monitor.yml/dispatches
+
+Authorization: Bearer github_pat_xxx
+Accept: application/vnd.github+json
+X-GitHub-Api-Version: 2022-11-28
+Content-Type: application/json
+
+{"ref":"main","inputs":{"mode":"session","dry_run":"false"}}
+```
+
+成功返回 **204 No Content**（没有响应体，正常）。
+
+### 为什么分两个 job
+
+cron 表达式写不出「09:03 和 12:33」这种两个不规律时刻，所以建两条：
+
+| job | cron | 时区 |
+|---|---|---|
+| 听股-上午 | `3 9 * * 1-5` | Asia/Shanghai |
+| 听股-下午 | `33 12 * * 1-5` | Asia/Shanghai |
+
+cron-job.org 免费版：最小间隔 1 分钟、不限 job 数、支持自定义 header 和 POST body、
+保留最近 50 次执行记录（响应头和响应体存 2 天）、连续失败 25 次会自动停用并可选邮件通知。

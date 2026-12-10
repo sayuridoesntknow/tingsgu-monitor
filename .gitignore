@@ -1,2 +1,5 @@
 config.local.json
 _draft*
+# 本地跑法：bark.txt 里是推送 key，log 是运行日志，都不入库
+local/bark.txt
+local/log/
